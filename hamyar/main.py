@@ -157,7 +157,9 @@ def show_user_menu(chat_id, msg_id=None):
     ]
     text = "📎 منوی فایل‌یار\nیک گزینه را انتخاب کنید:"
     if msg_id:
-        edit_message(chat_id, msg_id, text, buttons)
+        res = edit_message(chat_id, msg_id, text, buttons)
+        if not res.get("ok"):
+            send_inline(chat_id, text, buttons)
     else:
         send_inline(chat_id, text, buttons)
 
@@ -173,7 +175,9 @@ def show_admin_menu(chat_id, msg_id=None):
     ]
     text = "🛠 پنل مدیریت فایل‌یار"
     if msg_id:
-        edit_message(chat_id, msg_id, text, buttons)
+        res = edit_message(chat_id, msg_id, text, buttons)
+        if not res.get("ok"):
+            send_inline(chat_id, text, buttons)
     else:
         send_inline(chat_id, text, buttons)
 
@@ -347,7 +351,7 @@ def handle_message(m):
 
     # --- ادمین: /admin ---
     if cid == config.ADMIN_ID and txt == "/admin":
-        show_admin_menu(cid, msg_id)
+        show_admin_menu(cid)
         return
 
     # --- state های ادمین ---
@@ -410,7 +414,7 @@ def handle_message(m):
 
     # --- /start ---
     if txt == "/start":
-        show_user_menu(cid, msg_id)
+        show_user_menu(cid)
         return
 
     # --- قیمت ---
@@ -446,12 +450,17 @@ def bot_loop():
     print(f"[DEBUG] ADMIN_ID: {config.ADMIN_ID}", flush=True)
     print(f"[DEBUG] API_BASE prefix: {API_BASE[:40]}...", flush=True)
 
-    # تست اولیه getMe
     try:
         me = requests.post(f"{API_BASE}/getMe", timeout=15).json()
         print(f"[DEBUG] getMe -> {me}", flush=True)
     except Exception as e:
         print(f"[DEBUG] getMe EXC: {e}", flush=True)
+
+    try:
+        delwh = requests.post(f"{API_BASE}/deleteWebhook", timeout=15).json()
+        print(f"[DEBUG] deleteWebhook -> {delwh}", flush=True)
+    except Exception as e:
+        print(f"[DEBUG] deleteWebhook EXC: {e}", flush=True)
 
     while True:
         try:
