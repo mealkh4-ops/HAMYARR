@@ -29,6 +29,20 @@ def init_db():
                   authority TEXT UNIQUE,
                   status TEXT,
                   created_at TEXT)''')
+     c.execute('''CREATE TABLE IF NOT EXISTS categories
+             (id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT UNIQUE,
+              parent_id INTEGER DEFAULT NULL,
+              created_at TEXT)''')
+
+      c.execute('''CREATE TABLE IF NOT EXISTS notes
+             (id INTEGER PRIMARY KEY AUTOINCREMENT,
+              title TEXT,
+              category_id INTEGER,
+              file_id TEXT,
+              file_type TEXT,
+              uploaded_by INTEGER,
+              created_at TEXT)''')
     conn.commit()
     conn.close()
 
