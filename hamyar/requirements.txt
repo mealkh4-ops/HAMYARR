@@ -1,4 +1,3 @@
-soroush-bot>=1.0.0
 Flask
 Pillow
 pypdf
