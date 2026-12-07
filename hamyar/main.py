@@ -1,6 +1,6 @@
 import os
-import threading
 import time
+import threading
 import tempfile
 from datetime import datetime, timedelta
 from flask import Flask
@@ -11,13 +11,16 @@ from database import (
     init_db, save_user, get_user, check_subscription,
     get_remaining_quota, consume_quota, activate_subscription,
     block_user, get_all_users,
+    set_state, get_state, clear_state,
+    add_category, get_categories, delete_category, rename_category,
+    add_note, get_notes_by_category, get_note, delete_note, rename_note,
 )
-from services.image_tools import compress_image, generate_qr, images_to_pdf
-from services.pdf_tools import merge_pdfs, pdf_to_images
-from services.ocr_tool import extract_text
+from handlers.menu import (
+    handle_command, handle_photo, handle_document, handle_text_qr,
+    menu_text, can_use,
+)
 
 API_BASE = f"https://api.splus.ir/bot{config.BOT_TOKEN}"
-
 web_app = Flask(__name__)
 
 @web_app.route('/')
@@ -25,7 +28,7 @@ web_app = Flask(__name__)
 def health():
     return "FileYar bot is running", 200
 
-# ---------- لایه API سروش ----------
+# ================== API ==================
 def api(method, **params):
     try:
         r = requests.post(f"{API_BASE}/{method}", json=params, timeout=60)
@@ -34,17 +37,29 @@ def api(method, **params):
         print(f"[API ERROR] {method}: {e}", flush=True)
         return {"ok": False}
 
-def send(chat_id, text, reply_to=None, parse_mode=None):
+def send(chat_id, text, reply_to=None):
     p = {"chat_id": chat_id, "text": text}
-    if reply_to:
-        p["reply_to_message_id"] = reply_to
-    if parse_mode:
-        p["parse_mode"] = parse_mode
+    if reply_to: p["reply_to_message_id"] = reply_to
     return api("sendMessage", **p)
 
-def send_photo(chat_id, photo_path, caption=None, reply_to=None):
+def send_inline(chat_id, text, buttons, reply_to=None):
+    p = {"chat_id": chat_id, "text": text,
+         "reply_markup": {"inline_keyboard": buttons}}
+    if reply_to: p["reply_to_message_id"] = reply_to
+    return api("sendMessage", **p)
+
+def edit_message(chat_id, message_id, text, buttons=None):
+    p = {"chat_id": chat_id, "message_id": message_id, "text": text}
+    if buttons:
+        p["reply_markup"] = {"inline_keyboard": buttons}
+    return api("editMessageText", **p)
+
+def answer_callback(callback_id, text=""):
+    return api("answerCallbackQuery", callback_query_id=callback_id, text=text)
+
+def send_photo(chat_id, path, caption=None, reply_to=None):
     try:
-        with open(photo_path, 'rb') as f:
+        with open(path, 'rb') as f:
             data = {"chat_id": chat_id}
             if caption: data["caption"] = caption
             if reply_to: data["reply_to_message_id"] = reply_to
@@ -52,12 +67,12 @@ def send_photo(chat_id, photo_path, caption=None, reply_to=None):
                               files={"photo": f}, timeout=120)
             return r.json()
     except Exception as e:
-        print(f"[SEND PHOTO ERROR] {e}", flush=True)
+        print(f"[SEND PHOTO] {e}", flush=True)
         return {"ok": False}
 
-def send_document(chat_id, doc_path, caption=None, reply_to=None):
+def send_document(chat_id, path, caption=None, reply_to=None):
     try:
-        with open(doc_path, 'rb') as f:
+        with open(path, 'rb') as f:
             data = {"chat_id": chat_id}
             if caption: data["caption"] = caption
             if reply_to: data["reply_to_message_id"] = reply_to
@@ -65,141 +80,38 @@ def send_document(chat_id, doc_path, caption=None, reply_to=None):
                               files={"document": f}, timeout=180)
             return r.json()
     except Exception as e:
-        print(f"[SEND DOC ERROR] {e}", flush=True)
+        print(f"[SEND DOC] {e}", flush=True)
         return {"ok": False}
 
+def send_document_by_id(chat_id, file_id, caption=None, reply_to=None):
+    p = {"chat_id": chat_id, "document": file_id}
+    if caption: p["caption"] = caption
+    if reply_to: p["reply_to_message_id"] = reply_to
+    return api("sendDocument", **p)
+
 def get_file_url(file_id):
-    """آدرس دانلود فایل را از سروش می‌گیرد"""
     res = api("getFile", file_id=file_id)
     if not res.get("ok"):
         return None
-    file_path = res["result"].get("file_path")
-    if not file_path:
-        return None
-    return f"https://api.splus.ir/file/bot{config.BOT_TOKEN}/{file_path}"
+    fp = res["result"].get("file_path")
+    if not fp: return None
+    return f"https://api.splus.ir/file/bot{config.BOT_TOKEN}/{fp}"
 
-def download_file(file_id, dest_path):
+def download_file(file_id, dest):
     url = get_file_url(file_id)
-    if not url:
-        return False
+    if not url: return False
     try:
         with requests.get(url, stream=True, timeout=180) as r:
             r.raise_for_status()
-            with open(dest_path, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=8192):
+            with open(dest, 'wb') as f:
+                for chunk in r.iter_content(8192):
                     f.write(chunk)
         return True
     except Exception as e:
-        print(f"[DOWNLOAD ERROR] {e}", flush=True)
+        print(f"[DOWNLOAD] {e}", flush=True)
         return False
 
-# ---------- منطق ربات ----------
-def handle_message(m):
-    msg_id = m["message_id"]
-    chat = m.get("chat", {})
-    cid = chat["id"]
-    first_name = chat.get("first_name", "")
-    username = chat.get("username", "")
-
-    save_user(cid, first_name, username)
-
-    user = get_user(cid)
-    if user and user[3] == 1:
-        return  # مسدود
-
-    txt = (m.get("text") or "").strip()
-
-    # ---------- دستورات ادمین ----------
-    if cid == config.ADMIN_ID and txt:
-        if txt == "/users":
-            rows = get_all_users()
-            report = "👥 کاربران:\n"
-            for r in rows[:30]:
-                report += f"{'🚫' if r[3] else '✅'} {r[0]} | {r[1]}\n"
-            send(cid, report or "خالی", msg_id)
-            return
-        if txt.startswith("/activate "):
-            try:
-                target = int(txt.split()[1])
-                activate_subscription(target, "monthly", 30)
-                send(cid, f"✅ اشتراک ۳۰ روزه برای {target} فعال شد.", msg_id)
-            except Exception:
-                send(cid, "فرمت: /activate 123456789", msg_id)
-            return
-        if txt.startswith("/block "):
-            try:
-                block_user(int(txt.split()[1]))
-                send(cid, "کاربر مسدود شد.", msg_id)
-            except Exception:
-                send(cid, "فرمت: /block 123456789", msg_id)
-            return
-
-    # ---------- /start ----------
-    if txt == "/start":
-        if check_subscription(cid):
-            status = "💎 اشتراک ویژه فعال"
-        else:
-            remaining = get_remaining_quota(cid, config.FREE_LIMIT)
-            status = f"🆓 رایگان - سهمیه: {remaining} از {config.FREE_LIMIT}"
-        send(cid,
-             f"سلام {first_name}! 👋\nبه فایل‌یار خوش آمدید.\n\n"
-             f"وضعیت: {status}\n\n"
-             "• عکس بفرستید تا فشرده کنم\n"
-             "• متن بفرستید تا QR بسازم\n"
-             "• «قیمت» بفرستید تا قیمت‌های لحظه‌ای بگیرید",
-             msg_id)
-        return
-
-    # ---------- قیمت ----------
-    if txt == "قیمت":
-        send(cid, get_prices(), msg_id)
-        return
-
-    # ---------- عکس ----------
-    photos = m.get("photo")
-    if photos:
-        allowed, remaining = can_use(cid)
-        if not allowed:
-            send(cid, "⛔ سهمیه رایگان تمام شده. لطفاً اشتراک تهیه کنید.", msg_id)
-            return
-        # بزرگترین سایز
-        file_id = photos[-1]["file_id"]
-        with tempfile.TemporaryDirectory() as tmpdir:
-            in_path = os.path.join(tmpdir, "in.jpg")
-            out_path = os.path.join(tmpdir, "out.jpg")
-            if not download_file(file_id, in_path):
-                send(cid, "⚠️ خطا در دریافت فایل.", msg_id)
-                return
-            try:
-                compress_image(in_path, out_path, quality=50)
-                send_photo(cid, out_path, caption="✅ عکس فشرده شد.", reply_to=msg_id)
-                if not check_subscription(cid):
-                    consume_quota(cid)
-                    if isinstance(remaining, int):
-                        send(cid, f"🔋 سهمیه باقی‌مانده: {remaining - 1}", msg_id)
-            except Exception as e:
-                send(cid, f"⚠️ خطا: {str(e)[:80]}", msg_id)
-        return
-
-    # ---------- متن → QR یا ترجمه ----------
-    if txt:
-        if txt.startswith("http"):
-            with tempfile.TemporaryDirectory() as tmpdir:
-                out_path = os.path.join(tmpdir, "qr.png")
-                try:
-                    generate_qr(txt, out_path)
-                    send_photo(cid, out_path, caption="✅ QR ساخته شد.", reply_to=msg_id)
-                except Exception as e:
-                    send(cid, f"⚠️ خطا: {str(e)[:80]}", msg_id)
-        else:
-            send(cid, "لطفاً عکس بفرستید یا لینک بدهید.", msg_id)
-
-def can_use(chat_id):
-    if check_subscription(chat_id):
-        return True, "unlimited"
-    remaining = get_remaining_quota(chat_id, config.FREE_LIMIT)
-    return (remaining > 0), remaining
-
+# ================== قیمت ==================
 def get_prices():
     try:
         r = requests.get("https://call1.tgju.org/ajax.json",
@@ -208,8 +120,7 @@ def get_prices():
         def find(*keys):
             for k in keys:
                 p = cur.get(k, {}).get("p", "")
-                if p and p != "0":
-                    return p
+                if p and p != "0": return p
             return "—"
         return (
             "💰 قیمت‌های لحظه‌ای\n"
@@ -220,25 +131,349 @@ def get_prices():
     except Exception as e:
         return f"⚠️ خطا: {e}"
 
-# ---------- حلقه polling ----------
+# ================== منوها ==================
+def show_user_menu(chat_id, msg_id=None):
+    buttons = [
+        [{"text": "📚 جزوه‌ها", "callback_data": "user:categories"}],
+        [{"text": "🖼 عکس به PDF", "callback_data": "user:img2pdf"}],
+        [{"text": "📄 PDF به عکس", "callback_data": "user:pdf2img"}],
+        [{"text": "🔗 ساخت QR", "callback_data": "user:qr"}],
+        [{"text": "👤 حساب من", "callback_data": "user:account"}],
+    ]
+    text = "📎 منوی فایل‌یار\nیک گزینه را انتخاب کنید:"
+    if msg_id:
+        edit_message(chat_id, msg_id, text, buttons)
+    else:
+        send_inline(chat_id, text, buttons)
+
+def show_admin_menu(chat_id, msg_id=None):
+    buttons = [
+        [{"text": "📂 مدیریت دسته‌بندی‌ها", "callback_data": "adm:cats"}],
+        [{"text": "📝 مدیریت جزوه‌ها", "callback_data": "adm:notes"}],
+        [{"text": "➕ افزودن دسته‌بندی", "callback_data": "adm:addcat"}],
+        [{"text": "⬆️ آپلود جزوه جدید", "callback_data": "adm:upload"}],
+        [{"text": "👥 کاربران", "callback_data": "adm:users"}],
+        [{"text": "📊 آمار", "callback_data": "adm:stats"}],
+        [{"text": "📢 پیام همگانی", "callback_data": "adm:broadcast"}],
+    ]
+    text = "🛠 پنل مدیریت فایل‌یار"
+    if msg_id:
+        edit_message(chat_id, msg_id, text, buttons)
+    else:
+        send_inline(chat_id, text, buttons)
+
+# ================== Callback ==================
+def handle_callback(cb):
+    cb_id = cb["id"]
+    data = cb.get("data", "")
+    msg = cb.get("message", {})
+    chat_id = msg.get("chat", {}).get("id")
+    msg_id = msg.get("message_id")
+    answer_callback(cb_id)
+    if not chat_id or not data:
+        return
+
+    is_admin = (chat_id == config.ADMIN_ID)
+
+    # ---------- کاربر ----------
+    if data == "user:menu":
+        show_user_menu(chat_id, msg_id)
+        return
+    if data == "user:categories":
+        cats = get_categories()
+        if not cats:
+            send(chat_id, "هنوز دسته‌بندی‌ای ساخته نشده.", msg_id)
+            return
+        buttons = [[{"text": f"📁 {name}", "callback_data": f"user:cat:{cid}"}]
+                   for cid, name in cats]
+        buttons.append([{"text": "🔙 بازگشت", "callback_data": "user:menu"}])
+        edit_message(chat_id, msg_id, "📚 دسته‌بندی‌ها:", buttons)
+        return
+    if data.startswith("user:cat:"):
+        cat_id = int(data.split(":")[2])
+        notes = get_notes_by_category(cat_id)
+        if not notes:
+            send(chat_id, "در این دسته جزوه‌ای نیست.", msg_id)
+            return
+        buttons = [[{"text": f"📄 {t}", "callback_data": f"user:note:{nid}"}]
+                   for nid, t, fid, ft in notes]
+        buttons.append([{"text": "🔙 بازگشت", "callback_data": "user:categories"}])
+        edit_message(chat_id, msg_id, "جزوه‌های این دسته:", buttons)
+        return
+    if data.startswith("user:note:"):
+        note_id = int(data.split(":")[2])
+        note = get_note(note_id)
+        if note:
+            send_document_by_id(chat_id, note[3], caption=f"📄 {note[1]}", reply_to=msg_id)
+        return
+    if data == "user:img2pdf":
+        set_state(chat_id, "img2pdf", [])
+        send(chat_id, "🖼 عکس‌ها را بفرستید. /done برای ساخت PDF.", msg_id)
+        return
+    if data == "user:pdf2img":
+        set_state(chat_id, "pdf2img_wait", [])
+        send(chat_id, "📄 یک PDF بفرستید.", msg_id)
+        return
+    if data == "user:qr":
+        set_state(chat_id, "qr_wait", [])
+        send(chat_id, "🔗 لینک یا متن را بفرستید.", msg_id)
+        return
+    if data == "user:account":
+        if check_subscription(chat_id):
+            text = "💎 اشتراک ویژه فعال"
+        else:
+            rem = get_remaining_quota(chat_id, config.FREE_LIMIT)
+            text = f"🆓 رایگان - سهمیه: {rem}/{config.FREE_LIMIT}"
+        buttons = [[{"text": "🔙 بازگشت", "callback_data": "user:menu"}]]
+        edit_message(chat_id, msg_id, text, buttons)
+        return
+
+    # ---------- ادمین ----------
+    if not is_admin:
+        return
+    if data == "adm:menu":
+        show_admin_menu(chat_id, msg_id)
+        return
+    if data == "adm:cats":
+        cats = get_categories()
+        buttons = [[{"text": f"📁 {name}", "callback_data": f"adm:catview:{cid}"}]
+                   for cid, name in cats]
+        buttons.append([{"text": "➕ افزودن", "callback_data": "adm:addcat"}])
+        buttons.append([{"text": "🔙 بازگشت", "callback_data": "adm:menu"}])
+        edit_message(chat_id, msg_id, "📂 دسته‌بندی‌ها:", buttons)
+        return
+    if data.startswith("adm:catview:"):
+        cat_id = int(data.split(":")[2])
+        buttons = [
+            [{"text": "✏️ تغییر نام", "callback_data": f"adm:rencat:{cat_id}"}],
+            [{"text": "🗑 حذف دسته", "callback_data": f"adm:delcat:{cat_id}"}],
+            [{"text": "🔙 بازگشت", "callback_data": "adm:cats"}],
+        ]
+        edit_message(chat_id, msg_id, "مدیریت دسته:", buttons)
+        return
+    if data.startswith("adm:rencat:"):
+        cat_id = int(data.split(":")[2])
+        set_state(chat_id, "rename_category", {"cat_id": cat_id})
+        send(chat_id, "نام جدید دسته را بفرستید.", msg_id)
+        return
+    if data.startswith("adm:delcat:"):
+        cat_id = int(data.split(":")[2])
+        delete_category(cat_id)
+        send(chat_id, "✅ دسته حذف شد.", msg_id)
+        show_admin_menu(chat_id)
+        return
+    if data == "adm:addcat":
+        set_state(chat_id, "add_category", [])
+        send(chat_id, "نام دسته جدید را بفرستید.", msg_id)
+        return
+    if data == "adm:notes":
+        cats = get_categories()
+        if not cats:
+            send(chat_id, "اول یک دسته بسازید.", msg_id)
+            return
+        buttons = [[{"text": f"📁 {name}", "callback_data": f"adm:catnotes:{cid}"}]
+                   for cid, name in cats]
+        buttons.append([{"text": "🔙 بازگشت", "callback_data": "adm:menu"}])
+        edit_message(chat_id, msg_id, "دسته را انتخاب کنید:", buttons)
+        return
+    if data.startswith("adm:catnotes:"):
+        cat_id = int(data.split(":")[2])
+        notes = get_notes_by_category(cat_id)
+        buttons = [[{"text": f"📄 {t}", "callback_data": f"adm:noteview:{nid}"}]
+                   for nid, t, fid, ft in notes]
+        buttons.append([{"text": "⬆️ آپلود جدید", "callback_data": f"adm:upload:{cat_id}"}])
+        buttons.append([{"text": "🔙 بازگشت", "callback_data": "adm:notes"}])
+        edit_message(chat_id, msg_id, "جزوه‌ها:", buttons)
+        return
+    if data.startswith("adm:noteview:"):
+        note_id = int(data.split(":")[2])
+        buttons = [
+            [{"text": "✏️ تغییر عنوان", "callback_data": f"adm:rennote:{note_id}"}],
+            [{"text": "🗑 حذف", "callback_data": f"adm:delnote:{note_id}"}],
+            [{"text": "🔙 بازگشت", "callback_data": "adm:notes"}],
+        ]
+        edit_message(chat_id, msg_id, "مدیریت جزوه:", buttons)
+        return
+    if data.startswith("adm:rennote:"):
+        note_id = int(data.split(":")[2])
+        set_state(chat_id, "rename_note", {"note_id": note_id})
+        send(chat_id, "عنوان جدید را بفرستید.", msg_id)
+        return
+    if data.startswith("adm:delnote:"):
+        note_id = int(data.split(":")[2])
+        delete_note(note_id)
+        send(chat_id, "✅ جزوه حذف شد.", msg_id)
+        show_admin_menu(chat_id)
+        return
+    if data == "adm:upload" or data.startswith("adm:upload:"):
+        if data.startswith("adm:upload:") and data != "adm:upload":
+            cat_id = int(data.split(":")[2])
+            set_state(chat_id, "upload_note_wait_file", {"cat_id": cat_id})
+            send(chat_id, "📄 فایل یا عکس جزوه را بفرستید.", msg_id)
+        else:
+            cats = get_categories()
+            if not cats:
+                send(chat_id, "اول یک دسته بسازید.", msg_id)
+                return
+            buttons = [[{"text": f"📁 {name}", "callback_data": f"adm:upload:{cid}"}]
+                       for cid, name in cats]
+            edit_message(chat_id, msg_id, "دسته را انتخاب کنید:", buttons)
+        return
+    if data == "adm:users":
+        rows = get_all_users()
+        text = "👥 کاربران:\n" + "\n".join(
+            f"{'🚫' if r[3] else '✅'} {r[0]} | {r[1]}" for r in rows[:30]
+        )
+        buttons = [[{"text": "🔙 بازگشت", "callback_data": "adm:menu"}]]
+        edit_message(chat_id, msg_id, text or "خالی", buttons)
+        return
+    if data == "adm:stats":
+        rows = get_all_users()
+        subs = sum(1 for r in rows if r[4] and r[5] and datetime.fromisoformat(r[5]) > datetime.now())
+        text = f"📊 آمار:\n👥 کل: {len(rows)}\n💎 اشتراک فعال: {subs}"
+        buttons = [[{"text": "🔙 بازگشت", "callback_data": "adm:menu"}]]
+        edit_message(chat_id, msg_id, text, buttons)
+        return
+    if data == "adm:broadcast":
+        set_state(chat_id, "broadcast_wait", [])
+        send(chat_id, "متن پیام همگانی را بفرستید.", msg_id)
+        return
+
+# ================== Message handler ==================
+def handle_message(m):
+    msg_id = m["message_id"]
+    chat = m.get("chat", {})
+    cid = chat["id"]
+    first_name = chat.get("first_name", "")
+    username = chat.get("username", "")
+    save_user(cid, first_name, username)
+
+    user = get_user(cid)
+    if user and user[3] == 1:
+        return
+
+    txt = (m.get("text") or "").strip()
+
+    # --- ادمین: /admin ---
+    if cid == config.ADMIN_ID and txt == "/admin":
+        show_admin_menu(cid, msg_id)
+        return
+
+    # --- state های ادمین ---
+    if cid == config.ADMIN_ID:
+        action, payload = get_state(cid)
+
+        if action == "add_category" and txt:
+            add_category(txt)
+            clear_state(cid)
+            send(cid, f"✅ دسته «{txt}» ساخته شد.", msg_id)
+            show_admin_menu(cid)
+            return
+
+        if action == "rename_category" and txt:
+            rename_category(payload["cat_id"], txt)
+            clear_state(cid)
+            send(cid, f"✅ نام دسته به «{txt}» تغییر کرد.", msg_id)
+            show_admin_menu(cid)
+            return
+
+        if action == "rename_note" and txt:
+            rename_note(payload["note_id"], txt)
+            clear_state(cid)
+            send(cid, f"✅ عنوان جزوه به «{txt}» تغییر کرد.", msg_id)
+            show_admin_menu(cid)
+            return
+
+        if action == "broadcast_wait" and txt:
+            rows = get_all_users()
+            ok = 0
+            for r in rows:
+                if r[3]: continue
+                if send(r[0], txt).get("ok"):
+                    ok += 1
+                time.sleep(0.1)
+            clear_state(cid)
+            send(cid, f"📢 پیام به {ok} کاربر ارسال شد.", msg_id)
+            return
+
+        if action == "upload_note_wait_file":
+            doc = m.get("document")
+            photos = m.get("photo")
+            if doc:
+                file_id, ftype = doc["file_id"], "document"
+            elif photos:
+                file_id, ftype = photos[-1]["file_id"], "photo"
+            else:
+                send(cid, "لطفاً فایل یا عکس بفرستید.", msg_id)
+                return
+            set_state(cid, "upload_note_wait_title",
+                      {"cat_id": payload["cat_id"], "file_id": file_id, "ftype": ftype})
+            send(cid, "حالا عنوان جزوه را بفرستید.", msg_id)
+            return
+
+        if action == "upload_note_wait_title" and txt:
+            add_note(txt, payload["cat_id"], payload["file_id"], payload["ftype"], cid)
+            clear_state(cid)
+            send(cid, f"✅ جزوه «{txt}» ذخیره شد.", msg_id)
+            show_admin_menu(cid)
+            return
+
+    # --- دستورات منو ---
+    if txt and txt.startswith("/"):
+        if handle_command(cid, msg_id, txt, send, send_photo, send_document):
+            return
+
+    # --- /start ---
+    if txt == "/start":
+        show_user_menu(cid, msg_id)
+        return
+
+    # --- قیمت ---
+    if txt == "قیمت":
+        send(cid, get_prices(), msg_id)
+        return
+
+    # --- عکس ---
+    photos = m.get("photo")
+    if photos:
+        handle_photo(cid, msg_id, photos, send, send_photo, send_document, download_file)
+        return
+
+    # --- فایل ---
+    doc = m.get("document")
+    if doc:
+        handle_document(cid, msg_id, doc, send, send_document, download_file)
+        return
+
+    # --- متن: QR یا راهنما ---
+    if txt:
+        action, _ = get_state(cid)
+        if action == "qr_wait":
+            if handle_text_qr(cid, msg_id, txt, send, send_photo):
+                return
+        send(cid, "برای مشاهده منو /start را بزنید.", msg_id)
+
+# ================== Polling loop ==================
 def bot_loop():
     offset = 0
     print("🤖 FileYar bot polling started...", flush=True)
     while True:
         try:
-            res = api("getUpdates", offset=offset, timeout=30,
-                      limit=100, allowed_updates=["message"])
+            res = api("getUpdates", offset=offset, timeout=30, limit=100,
+                      allowed_updates=["message", "callback_query"])
             if not res.get("ok"):
                 time.sleep(3)
                 continue
             for u in res.get("result", []):
                 offset = u["update_id"] + 1
+                if u.get("callback_query"):
+                    try: handle_callback(u["callback_query"])
+                    except Exception as e: print(f"[CB ERROR] {e}", flush=True)
+                    continue
                 msg = u.get("message")
                 if msg:
-                    try:
-                        handle_message(msg)
-                    except Exception as e:
-                        print(f"[HANDLER ERROR] {e}", flush=True)
+                    try: handle_message(msg)
+                    except Exception as e: print(f"[MSG ERROR] {e}", flush=True)
         except Exception as e:
             print(f"[LOOP ERROR] {e}", flush=True)
             time.sleep(3)
