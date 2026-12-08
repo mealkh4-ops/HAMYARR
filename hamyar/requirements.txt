@@ -6,5 +6,5 @@ qrcode[pil]
 pytesseract
 python-dotenv
 requests
-deep-translator
+translators
 jdatetime
