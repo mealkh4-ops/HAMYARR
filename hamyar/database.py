@@ -8,7 +8,32 @@ DB_NAME = os.path.join(os.path.dirname(__file__), "fileyar.db")
 GRADES = ["هفتم", "هشتم", "نهم", "دهم", "یازدهم", "دوازدهم"]
 FIELDS = ["ریاضی فیزیک", "علوم تجربی", "علوم انسانی", "معارف اسلامی"]
 SECOND_GRADES = ["دهم", "یازدهم", "دوازدهم"]
+def was_motivation_sent_today(chat_id):
+    today = datetime.now().date().isoformat()
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT last_sent FROM daily_motivations WHERE chat_id=?", (chat_id,))
+    row = c.fetchone()
+    conn.close()
+    return row and row[0] == today
 
+def mark_motivation_sent(chat_id):
+    today = datetime.now().date().isoformat()
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute('''INSERT INTO daily_motivations (chat_id, last_sent) VALUES (?, ?)
+                 ON CONFLICT(chat_id) DO UPDATE SET last_sent=excluded.last_sent''',
+              (chat_id, today))
+    conn.commit()
+    conn.close()
+
+def get_approved_users():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT chat_id, grade FROM users WHERE is_approved=1 AND is_blocked=0")
+    rows = c.fetchall()
+    conn.close()
+    return rows
 def init_db():
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
