@@ -10,4 +10,4 @@ def translate_text(text, target="fa"):
     try:
         return GoogleTranslator(source="auto", target=target).translate(text)
     except Exception as e:
-        return f"⚠️ ترجمه در دسترس نیست: {e}"
+        return f"⚠️ ترجمه در دسترس نیست: {e}" 
