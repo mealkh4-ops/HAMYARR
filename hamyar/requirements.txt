@@ -5,6 +5,5 @@ pdf2image
 qrcode[pil]
 pytesseract
 python-dotenv
-irgateway
 requests
 deep-translator
