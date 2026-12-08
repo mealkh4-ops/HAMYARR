@@ -86,6 +86,9 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS daily_motivations
              (chat_id INTEGER PRIMARY KEY,
               last_sent TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS daily_motivations
+             (chat_id INTEGER PRIMARY KEY,
+              last_sent TEXT)''')
     c.execute('''CREATE TABLE IF NOT EXISTS referrals
                  (id INTEGER PRIMARY KEY AUTOINCREMENT,
                   inviter_id INTEGER,
