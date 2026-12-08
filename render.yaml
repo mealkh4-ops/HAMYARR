@@ -3,7 +3,9 @@ services:
     name: hamyar-bot
     runtime: python
     rootDir: hamyar
-    buildCommand: pip install -r requirements.txt
+    buildCommand: |
+      apt-get update && apt-get install -y tesseract-ocr tesseract-ocr-fas poppler-utils
+      pip install -r requirements.txt
     startCommand: python main.py
     plan: free
     envVars:
@@ -11,5 +13,19 @@ services:
         sync: false
       - key: ADMIN_ID
         sync: false
-      - key: FREE_LIMIT
-        value: 5
+      - key: CARD_NUMBER
+        sync: false
+      - key: CARD_HOLDER
+        sync: false
+      - key: SUBSCRIPTION_PRICE
+        value: 99000
+      - key: REFERRAL_BONUS
+        value: 50000
+      - key: MIN_WITHDRAW
+        value: 100000
+      - key: SUPPORT_USERNAME
+        sync: false
+      - key: KONKUR_DATE
+        value: "1404-04-15"    # تاریخ شمسی کنکور
+      - key: TIZHOOSHAN_DATE
+        value: "1404-03-30"    # تاریخ شمسی تیزهوشان
