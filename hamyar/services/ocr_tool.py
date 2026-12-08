@@ -1,13 +1,28 @@
 import pytesseract
 from PIL import Image
-from deep_translator import GoogleTranslator
+import translators as ts
 
 def extract_text(image_path, lang="fas+eng"):
     img = Image.open(image_path)
-    return pytesseract.image_to_string(img, lang=lang)
+    try:
+        return pytesseract.image_to_string(img, lang=lang)
+    except Exception as e:
+        return f"⚠️ OCR خطا: {str(e)[:80]}"
 
 def translate_text(text, target="fa"):
-    try:
-        return GoogleTranslator(source="auto", target=target).translate(text)
-    except Exception as e:
-        return f"⚠️ ترجمه در دسترس نیست: {e}" 
+    """ترجمه با چند سرویس پشتیبان (مثل فایل قدیمی)"""
+    services = ["google", "bing", "alibaba", "baidu", "youdao"]
+    for service in services:
+        try:
+            result = ts.translate_text(
+                text,
+                translator=service,
+                from_language="auto",
+                to_language=target,
+            )
+            if result and result.strip():
+                return result
+        except Exception as e:
+            print(f"[TRANSLATE {service} FAILED] {str(e)[:80]}", flush=True)
+            continue
+    return "⚠️ ترجمه در دسترس نیست. لطفاً بعداً امتحان کنید."
