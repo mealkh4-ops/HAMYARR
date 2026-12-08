@@ -7,3 +7,4 @@ pytesseract
 python-dotenv
 requests
 deep-translator
+jdatetime
