@@ -11,6 +11,9 @@ from database import (
     init_db, save_user, get_user, check_subscription,
     get_remaining_quota, consume_quota, activate_subscription,
     block_user, get_all_users,
+    add_subject, get_subject_by_name, get_all_subjects,
+    add_chapter, get_chapters_by_subject,
+    add_material, get_materials, delete_material,
 )
 from services.image_tools import compress_image, generate_qr
 from services.pdf_ops import extract_pages, merge_pdfs, get_pdf_info
@@ -19,8 +22,14 @@ API_BASE = f"https://api.splus.ir/bot{config.BOT_TOKEN}"
 
 web_app = Flask(__name__)
 
-# وضعیت هر کاربر در حافظه
+# وضعیت کاربران در حافظه
 user_state = {}
+
+KIND_LABELS = {
+    "jozve": "📖 جزوه",
+    "sample": "📝 نمونه سوال",
+    "book": "📘 کتاب",
+}
 
 
 @web_app.route('/')
@@ -39,12 +48,14 @@ def api(method, **params):
         return {"ok": False}
 
 
-def send(chat_id, text, reply_to=None, parse_mode=None):
+def send(chat_id, text, reply_to=None, parse_mode=None, reply_markup=None):
     p = {"chat_id": chat_id, "text": text}
     if reply_to:
         p["reply_to_message_id"] = reply_to
     if parse_mode:
         p["parse_mode"] = parse_mode
+    if reply_markup:
+        p["reply_markup"] = reply_markup
     return api("sendMessage", **p)
 
 
@@ -78,6 +89,15 @@ def send_document(chat_id, doc_path, caption=None, reply_to=None):
     except Exception as e:
         print(f"[SEND DOC ERROR] {e}", flush=True)
         return {"ok": False}
+
+
+def send_document_by_id(chat_id, file_id, caption=None, reply_to=None):
+    p = {"chat_id": chat_id, "document": file_id}
+    if caption:
+        p["caption"] = caption
+    if reply_to:
+        p["reply_to_message_id"] = reply_to
+    return api("sendDocument", **p)
 
 
 def get_file_url(file_id):
@@ -139,15 +159,13 @@ def get_prices():
 # ---------- کیبوردها ----------
 def main_reply_keyboard():
     return {
-        "keyboard": [
-            [{"text": "📋 منو"}],
-        ],
+        "keyboard": [[{"text": "📋 منو"}]],
         "resize_keyboard": True,
         "one_time_keyboard": False,
     }
 
 
-def menu_inline_keyboard():
+def main_menu_inline():
     return {
         "inline_keyboard": [
             [
@@ -159,41 +177,193 @@ def menu_inline_keyboard():
                 {"text": "🔳 ساخت QR", "callback_data": "menu_qr"},
             ],
             [
-                {"text": "💰 قیمت لحظه‌ای", "callback_data": "menu_price"},
+                {"text": "📚 مطالعه", "callback_data": "study_root"},
+                {"text": "💰 قیمت", "callback_data": "menu_price"},
+            ],
+            [
                 {"text": "👤 حساب من", "callback_data": "menu_account"},
             ],
         ]
     }
 
 
-def send_with_reply_keyboard(chat_id, text, reply_to=None):
-    p = {
-        "chat_id": chat_id,
-        "text": text,
-        "reply_markup": main_reply_keyboard(),
+def study_kind_inline():
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📖 جزوه‌ها", "callback_data": "study_kind:jozve"},
+                {"text": "📝 نمونه سوال‌ها", "callback_data": "study_kind:sample"},
+            ],
+            [
+                {"text": "📘 کتاب‌ها", "callback_data": "study_kind:book"},
+            ],
+            [
+                {"text": "↩️ بازگشت", "callback_data": "study_back_root"},
+            ],
+        ]
     }
-    if reply_to:
-        p["reply_to_message_id"] = reply_to
-    return api("sendMessage", **p)
 
 
-def send_with_inline_keyboard(chat_id, text, reply_to=None):
-    p = {
-        "chat_id": chat_id,
-        "text": text,
-        "reply_markup": menu_inline_keyboard(),
-    }
-    if reply_to:
-        p["reply_to_message_id"] = reply_to
-    return api("sendMessage", **p)
+def subjects_inline(kind):
+    subjects = get_all_subjects()
+    if not subjects:
+        return {
+            "inline_keyboard": [
+                [{"text": "⚠️ هنوز درسی ثبت نشده", "callback_data": "noop"}],
+                [{"text": "↩️ بازگشت", "callback_data": "study_root"}],
+            ]
+        }
+    rows = []
+    for sid, name in subjects:
+        rows.append([{"text": f"📚 {name}", "callback_data": f"study_subject:{kind}:{sid}"}])
+    rows.append([{"text": "↩️ بازگشت", "callback_data": "study_root"}])
+    return {"inline_keyboard": rows}
 
 
-def answer_callback(callback_id, text=None, show_alert=False):
-    p = {"callback_query_id": callback_id}
+def chapters_inline(kind, subject_id):
+    chapters = get_chapters_by_subject(subject_id)
+    if not chapters:
+        return {
+            "inline_keyboard": [
+                [{"text": "⚠️ فصلی برای این درس ثبت نشده", "callback_data": "noop"}],
+                [{"text": "↩️ بازگشت", "callback_data": f"study_kind:{kind}"}],
+            ]
+        }
+    rows = []
+    for cid_, name in chapters:
+        rows.append([{
+            "text": f"📑 {name}",
+            "callback_data": f"study_chapter:{kind}:{cid_}",
+        }])
+    rows.append([{"text": "↩️ بازگشت", "callback_data": f"study_kind:{kind}"}])
+    return {"inline_keyboard": rows}
+
+
+def answer_callback(cq_id, text=None, show_alert=False):
+    p = {"callback_query_id": cq_id}
     if text:
         p["text"] = text
         p["show_alert"] = show_alert
     return api("answerCallbackQuery", **p)
+
+
+# ---------- دستورات ادمین ----------
+def admin_handle(cid, msg_id, txt, doc):
+    """مدیریت دستورات ادمین. True برمی‌گرداند اگر پیام مصرف شده باشد."""
+    if cid != config.ADMIN_ID:
+        return False
+
+    # دستورات قبلی
+    if txt == "/users":
+        rows = get_all_users()
+        report = "👥 کاربران:\n"
+        for r in rows[:30]:
+            report += f"{'🚫' if r[3] else '✅'} {r[0]} | {r[1]}\n"
+        send(cid, report or "خالی", msg_id)
+        return True
+
+    if txt.startswith("/activate "):
+        try:
+            target = int(txt.split()[1])
+            activate_subscription(target, "monthly", 30)
+            send(cid, f"✅ اشتراک ۳۰ روزه برای {target} فعال شد.", msg_id)
+        except Exception:
+            send(cid, "فرمت: /activate 123456789", msg_id)
+        return True
+
+    if txt.startswith("/block "):
+        try:
+            block_user(int(txt.split()[1]))
+            send(cid, "کاربر مسدود شد.", msg_id)
+        except Exception:
+            send(cid, "فرمت: /block 123456789", msg_id)
+        return True
+
+    # ---------- درس‌ها ----------
+    if txt == "/subjects":
+        subs = get_all_subjects()
+        if not subs:
+            send(cid, "هیچ درسی ثبت نشده.", msg_id)
+        else:
+            text = "📚 دروس:\n" + "\n".join(f"• {s[0]} - {s[1]}" for s in subs)
+            send(cid, text, msg_id)
+        return True
+
+    if txt.startswith("/addsubject "):
+        name = txt[len("/addsubject "):].strip()
+        if not name:
+            send(cid, "فرمت: /addsubject ریاضی", msg_id)
+            return True
+        sid = add_subject(name)
+        if sid is None:
+            send(cid, f"⚠️ درس «{name}» قبلاً وجود دارد.", msg_id)
+        else:
+            send(cid, f"✅ درس «{name}» با شناسه {sid} اضافه شد.", msg_id)
+        return True
+
+    if txt.startswith("/chapters "):
+        name = txt[len("/chapters "):].strip()
+        sub = get_subject_by_name(name)
+        if not sub:
+            send(cid, f"⚠️ درس «{name}» یافت نشد.", msg_id)
+            return True
+        chapters = get_chapters_by_subject(sub[0])
+        if not chapters:
+            send(cid, f"برای «{name}» فصلی ثبت نشده.", msg_id)
+        else:
+            text = f"📑 فصل‌های {name}:\n" + "\n".join(f"• {c[0]} - {c[1]}" for c in chapters)
+            send(cid, text, msg_id)
+        return True
+
+    if txt.startswith("/addchapter "):
+        # /addchapter ریاضی فصل ۱
+        rest = txt[len("/addchapter "):].strip()
+        if " " not in rest:
+            send(cid, "فرمت: /addchapter ریاضی فصل ۱", msg_id)
+            return True
+        subj_name, chap_name = rest.split(" ", 1)
+        sub = get_subject_by_name(subj_name)
+        if not sub:
+            send(cid, f"⚠️ درس «{subj_name}» یافت نشد. اول با /addsubject اضافه کنید.", msg_id)
+            return True
+        cid_ch = add_chapter(sub[0], chap_name.strip())
+        if cid_ch is None:
+            send(cid, f"⚠️ فصل «{chap_name}» برای این درس قبلاً وجود دارد.", msg_id)
+        else:
+            send(cid, f"✅ فصل «{chap_name}» با شناسه {cid_ch} به درس «{subj_name}» اضافه شد.", msg_id)
+        return True
+
+    # ---------- آپلود فایل با /upload ----------
+    if txt == "/upload":
+        user_state[cid] = {"action": "upload_kind"}
+        send(cid, "چه نوع فایلی می‌خواهید آپلود کنید؟", msg_id,
+             reply_markup={
+                 "inline_keyboard": [
+                     [{"text": "📖 جزوه", "callback_data": "up_kind:jozve"}],
+                     [{"text": "📝 نمونه سوال", "callback_data": "up_kind:sample"}],
+                     [{"text": "📘 کتاب", "callback_data": "up_kind:book"}],
+                     [{"text": "↩️ لغو", "callback_data": "up_cancel"}],
+                 ]
+             })
+        return True
+
+    # اگر ادمین در حالت آپلود است و فایل فرستاد
+    state = user_state.get(cid)
+    if state and state.get("action") == "upload_wait_file" and doc:
+        kind = state["kind"]
+        chapter_id = state["chapter_id"]
+        file_id = doc["file_id"]
+        file_name = doc.get("file_name", "file")
+        title = state.get("title") or file_name
+        try:
+            add_material(chapter_id, kind, title, file_id, file_name, cid)
+            send(cid, f"✅ فایل «{title}» به‌عنوان {KIND_LABELS[kind]} ذخیره شد.", msg_id)
+        except Exception as e:
+            send(cid, f"⚠️ خطا در ذخیره: {e}", msg_id)
+        user_state.pop(cid, None)
+        return True
+
+    return False
 
 
 # ---------- منطق ربات ----------
@@ -212,32 +382,10 @@ def handle_message(m):
 
     txt = (m.get("text") or "").strip()
     doc = m.get("document")
-    state = user_state.get(cid, {})
 
-    # ---------- دستورات ادمین ----------
-    if cid == config.ADMIN_ID and txt:
-        if txt == "/users":
-            rows = get_all_users()
-            report = "👥 کاربران:\n"
-            for r in rows[:30]:
-                report += f"{'🚫' if r[3] else '✅'} {r[0]} | {r[1]}\n"
-            send(cid, report or "خالی", msg_id)
-            return
-        if txt.startswith("/activate "):
-            try:
-                target = int(txt.split()[1])
-                activate_subscription(target, "monthly", 30)
-                send(cid, f"✅ اشتراک ۳۰ روزه برای {target} فعال شد.", msg_id)
-            except Exception:
-                send(cid, "فرمت: /activate 123456789", msg_id)
-            return
-        if txt.startswith("/block "):
-            try:
-                block_user(int(txt.split()[1]))
-                send(cid, "کاربر مسدود شد.", msg_id)
-            except Exception:
-                send(cid, "فرمت: /block 123456789", msg_id)
-            return
+    # ---------- ادمین ----------
+    if admin_handle(cid, msg_id, txt, doc):
+        return
 
     # ---------- /start ----------
     if txt == "/start":
@@ -246,22 +394,18 @@ def handle_message(m):
         else:
             remaining = get_remaining_quota(cid, config.FREE_LIMIT)
             status = f"🆓 رایگان - سهمیه: {remaining} از {config.FREE_LIMIT}"
-        send_with_reply_keyboard(
-            cid,
-            f"سلام {first_name}! 👋\nبه فایل‌یار خوش آمدید.\n\n"
-            f"وضعیت: {status}\n\n"
-            "برای دیدن امکانات، دکمه «📋 منو» را بزنید.",
-            msg_id,
-        )
+        send(cid,
+             f"سلام {first_name}! 👋\nبه فایل‌یار خوش آمدید.\n\n"
+             f"وضعیت: {status}\n\n"
+             "برای دیدن امکانات، دکمه «📋 منو» را بزنید.",
+             msg_id,
+             reply_markup=main_reply_keyboard())
         return
 
     # ---------- دکمه منو ----------
     if txt == "📋 منو":
-        send_with_inline_keyboard(
-            cid,
-            "📋 منوی فایل‌یار\nیکی از گزینه‌ها را انتخاب کنید:",
-            msg_id,
-        )
+        send(cid, "📋 منوی فایل‌یار\nیکی از گزینه‌ها را انتخاب کنید:",
+             msg_id, reply_markup=main_menu_inline())
         return
 
     # ---------- قیمت ----------
@@ -269,18 +413,17 @@ def handle_message(m):
         send(cid, get_prices(), msg_id)
         return
 
-    # ---------- شروع حالت ادغام ----------
-    if txt in ("ادغام", "/merge", "merge"):
-        user_state[cid] = {"action": "merge_collect", "files": []}
-        send(cid, "🔗 حالت ادغام فعال شد.\n"
-                  "چند فایل PDF بفرستید. وقتی تمام شد، بنویسید «تمام».\n"
-                  "برای لغو: «لغو»", msg_id)
-        return
+    # ---------- PDF ----------
+    if doc and state_get(cid, "action") is None:
+        pass
 
+    # ---------- لغو ----------
     if txt in ("لغو", "/cancel", "cancel"):
         user_state.pop(cid, None)
         send(cid, "لغو شد.", msg_id)
         return
+
+    state = user_state.get(cid, {})
 
     # ---------- دریافت PDF ----------
     if doc:
@@ -292,7 +435,7 @@ def handle_message(m):
 
         allowed, remaining = can_use(cid)
         if not allowed:
-            send(cid, "⛔ سهمیه رایگان تمام شده. لطفاً اشتراک تهیه کنید.", msg_id)
+            send(cid, "⛔ سهمیه رایگان تمام شده.", msg_id)
             return
 
         if state.get("action") == "merge_collect":
@@ -307,8 +450,8 @@ def handle_message(m):
                 os.replace(tmp_path, stable_path)
                 state["files"].append(stable_path)
                 user_state[cid] = state
-                send(cid, f"✅ فایل {len(state['files'])} دریافت شد. "
-                          f"فایل بعدی را بفرستید یا «تمام» بنویسید.", msg_id)
+                send(cid, f"✅ فایل {len(state['files'])} دریافت شد. فایل بعدی یا «تمام».",
+                     msg_id)
             return
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -321,36 +464,27 @@ def handle_message(m):
             except Exception as e:
                 send(cid, f"⚠️ PDF معتبر نیست: {str(e)[:80]}", msg_id)
                 return
-
             stable_dir = os.path.join(tempfile.gettempdir(), f"pdf_{cid}")
             os.makedirs(stable_dir, exist_ok=True)
             stable_path = os.path.join(stable_dir, "current.pdf")
             os.replace(in_path, stable_path)
-
-            user_state[cid] = {"action": "await_pages", "path": stable_path,
-                               "total": total}
-            note = "" if has_text else "\n⚠️ توجه: این PDF ممکن است اسکن‌شده باشد و متن قابل کپی نداشته باشد."
+            user_state[cid] = {"action": "await_pages", "path": stable_path, "total": total}
+            note = "" if has_text else "\n⚠️ توجه: PDF اسکن‌شده است و متن قابل کپی ندارد."
             send(cid,
                  f"📄 PDF دریافت شد ({total} صفحه).{note}\n\n"
-                 "برای تقطیع، بازه صفحات را بفرستید. مثال:\n"
-                 "• «5-10» → صفحات ۵ تا ۱۰\n"
-                 "• «1,3,5-7» → صفحات ۱ و ۳ و ۵ تا ۷\n\n"
-                 "یا برای دریافت کل فایل بدون تغییر، بنویسید «همه».\n"
+                 "بازه صفحات را بفرستید (مثال: 5-10 یا 1,3,5-7)\n"
+                 "یا «همه» برای دریافت کل فایل.\n"
                  "برای لغو: «لغو»",
                  msg_id)
         return
 
-    # ---------- پردازش پاسخ متنی حالت‌ها ----------
+    # ---------- پاسخ‌های متنی حالت‌ها ----------
     if state.get("action") == "await_pages" and txt:
         if txt == "همه":
-            try:
-                send_document(cid, state["path"], caption="📄 فایل PDF شما",
-                              reply_to=msg_id)
-                if not check_subscription(cid):
-                    consume_quota(cid)
-                user_state.pop(cid, None)
-            except Exception as e:
-                send(cid, f"⚠️ خطا: {str(e)[:80]}", msg_id)
+            send_document(cid, state["path"], caption="📄 فایل PDF شما", reply_to=msg_id)
+            if not check_subscription(cid):
+                consume_quota(cid)
+            user_state.pop(cid, None)
             return
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -358,12 +492,11 @@ def handle_message(m):
             try:
                 _, count = extract_pages(state["path"], out_path, txt)
             except ValueError as e:
-                send(cid, f"⚠️ {e}\nدوباره بفرستید یا «لغو» بزنید.", msg_id)
+                send(cid, f"⚠️ {e}\nدوباره بفرستید یا «لغو».", msg_id)
                 return
             except Exception as e:
                 send(cid, f"⚠️ خطا: {str(e)[:80]}", msg_id)
                 return
-
             send_document(cid, out_path,
                           caption=f"✅ {count} صفحه استخراج شد (متن حفظ شده).",
                           reply_to=msg_id)
@@ -379,7 +512,7 @@ def handle_message(m):
     if state.get("action") == "merge_collect" and txt == "تمام":
         files = state.get("files", [])
         if len(files) < 2:
-            send(cid, "⚠️ حداقل دو فایل PDF لازم است. فایل بعدی را بفرستید یا «لغو» بزنید.", msg_id)
+            send(cid, "⚠️ حداقل دو فایل PDF لازم است.", msg_id)
             return
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = os.path.join(tmpdir, "merged.pdf")
@@ -440,7 +573,11 @@ def handle_message(m):
             send(cid, "لطفاً PDF یا عکس بفرستید، یا دکمه «📋 منو» را بزنید.", msg_id)
 
 
-# ---------- پردازش callback_query ----------
+def state_get(chat_id, key):
+    return user_state.get(chat_id, {}).get(key)
+
+
+# ---------- callback_query ----------
 def handle_callback(cq):
     cq_id = cq["id"]
     cid = cq["from"]["id"]
@@ -450,23 +587,16 @@ def handle_callback(cq):
 
     answer_callback(cq_id)
 
+    # ---------- منوی اصلی ----------
     if data == "menu_extract":
-        send(cid,
-             "📄 برای تقطیع PDF:\n"
-             "1) یک فایل PDF بفرستید.\n"
-             "2) سپس بازه صفحات را بفرستید. مثال: 5-10 یا 1,3,5-7",
-             msg_id)
+        send(cid, "📄 یک فایل PDF بفرستید، سپس بازه صفحات را (مثل 5-10).", msg_id)
     elif data == "menu_merge":
         user_state[cid] = {"action": "merge_collect", "files": []}
-        send(cid,
-             "🔗 حالت ادغام فعال شد.\n"
-             "چند فایل PDF بفرستید. وقتی تمام شد، بنویسید «تمام».\n"
-             "برای لغو: «لغو»",
-             msg_id)
+        send(cid, "🔗 چند PDF بفرستید. وقتی تمام شد «تمام» بنویسید.", msg_id)
     elif data == "menu_compress":
-        send(cid, "🖼 یک عکس بفرستید تا فشرده‌اش کنم.", msg_id)
+        send(cid, "🖼 یک عکس بفرستید.", msg_id)
     elif data == "menu_qr":
-        send(cid, "🔳 یک لینک یا متن بفرستید تا QR بسازم.", msg_id)
+        send(cid, "🔳 یک لینک بفرستید.", msg_id)
     elif data == "menu_price":
         send(cid, get_prices(), msg_id)
     elif data == "menu_account":
@@ -476,8 +606,60 @@ def handle_callback(cq):
             remaining = get_remaining_quota(cid, config.FREE_LIMIT)
             status = f"🆓 رایگان - سهمیه: {remaining} از {config.FREE_LIMIT}"
         send(cid, f"👤 حساب شما\nوضعیت: {status}", msg_id)
-    else:
-        send(cid, "⚠️ گزینه ناشناخته.", msg_id)
+    elif data == "noop":
+        pass
+
+    # ---------- مطالعه ----------
+    elif data == "study_root":
+        send(cid, "📚 بخش مطالعه\nچه نوع محتوایی می‌خواهید؟",
+             msg_id, reply_markup=study_kind_inline())
+    elif data.startswith("study_kind:"):
+        kind = data.split(":", 1)[1]
+        if kind not in KIND_LABELS:
+            send(cid, "⚠️ نوع نامعتبر.", msg_id)
+            return
+        send(cid, f"{KIND_LABELS[kind]} — یک درس انتخاب کنید:",
+             msg_id, reply_markup=subjects_inline(kind))
+    elif data.startswith("study_subject:"):
+        _, kind, sid = data.split(":")
+        sid = int(sid)
+        send(cid, f"{KIND_LABELS[kind]} — یک فصل انتخاب کنید:",
+             msg_id, reply_markup=chapters_inline(kind, sid))
+    elif data.startswith("study_chapter:"):
+        _, kind, chid = data.split(":")
+        chid = int(chid)
+        mats = get_materials(chid, kind)
+        if not mats:
+            send(cid, f"⚠️ برای این فصل {KIND_LABELS[kind]} ثبت نشده.", msg_id)
+            return
+        for mid_, title, file_id, file_name in mats:
+            send_document_by_id(cid, file_id,
+                                caption=f"{KIND_LABELS[kind]}\n📄 {title}",
+                                reply_to=msg_id)
+
+    # ---------- آپلود ادمین ----------
+    elif data.startswith("up_kind:"):
+        kind = data.split(":", 1)[1]
+        if cid != config.ADMIN_ID:
+            send(cid, "⛔ فقط ادمین.", msg_id)
+            return
+        user_state[cid] = {"action": "upload_subject", "kind": kind}
+        send(cid, f"درس را انتخاب کنید ({KIND_LABELS[kind]}):",
+             msg_id, reply_markup=subjects_inline("upload_" + kind))
+    elif data.startswith("upload_") and data.startswith("upload_jozve:") or \
+         data.startswith("upload_sample:") or data.startswith("upload_book:"):
+        # فرمت: upload_<kind>:<subject_id>
+        left, sid = data.split(":")
+        kind = left.replace("upload_", "")
+        if cid != config.ADMIN_ID:
+            return
+        user_state[cid] = {"action": "upload_chapter", "kind": kind,
+                           "subject_id": int(sid)}
+        send(cid, "فصل را انتخاب کنید:",
+             msg_id, reply_markup=chapters_inline("upload_" + kind, int(sid)))
+    elif data.startswith("up_cancel"):
+        user_state.pop(cid, None)
+        send(cid, "لغو شد.", msg_id)
 
 
 # ---------- حلقه polling ----------
@@ -486,13 +668,8 @@ def bot_loop():
     print("🤖 FileYar bot polling started...", flush=True)
     while True:
         try:
-            res = api(
-                "getUpdates",
-                offset=offset,
-                timeout=30,
-                limit=100,
-                allowed_updates=["message", "callback_query"],
-            )
+            res = api("getUpdates", offset=offset, timeout=30,
+                      limit=100, allowed_updates=["message", "callback_query"])
             if not res.get("ok"):
                 time.sleep(3)
                 continue
