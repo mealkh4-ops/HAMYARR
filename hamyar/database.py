@@ -1,15 +1,13 @@
 import os
+import json
 import sqlite3
 from datetime import datetime, timedelta
 
 DB_NAME = os.path.join(os.path.dirname(__file__), "fileyar.db")
 
-
 def init_db():
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
-
-    # ---------- جداول قبلی ----------
     c.execute('''CREATE TABLE IF NOT EXISTS users
                  (chat_id INTEGER PRIMARY KEY,
                   first_name TEXT,
@@ -32,44 +30,28 @@ def init_db():
                   authority TEXT UNIQUE,
                   status TEXT,
                   created_at TEXT)''')
-
-    # ---------- جداول جدید: درس / فصل / منابع ----------
-    c.execute('''CREATE TABLE IF NOT EXISTS subjects
+    c.execute('''CREATE TABLE IF NOT EXISTS user_state
+                 (chat_id INTEGER PRIMARY KEY,
+                  action TEXT,
+                  payload TEXT,
+                  updated_at TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS categories
                  (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  name TEXT UNIQUE NOT NULL,
+                  name TEXT UNIQUE,
+                  parent_id INTEGER DEFAULT NULL,
                   created_at TEXT)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS chapters
+    c.execute('''CREATE TABLE IF NOT EXISTS notes
                  (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  subject_id INTEGER NOT NULL,
-                  name TEXT NOT NULL,
-                  created_at TEXT,
-                  UNIQUE(subject_id, name),
-                  FOREIGN KEY(subject_id) REFERENCES subjects(id))''')
-    c.execute('''CREATE TABLE IF NOT EXISTS materials
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  chapter_id INTEGER NOT NULL,
-                  kind TEXT NOT NULL,            -- 'jozve' | 'sample' | 'book'
                   title TEXT,
-                  file_id TEXT NOT NULL,
-                  file_name TEXT,
+                  category_id INTEGER,
+                  file_id TEXT,
+                  file_type TEXT,
                   uploaded_by INTEGER,
-                  created_at TEXT,
-                  FOREIGN KEY(chapter_id) REFERENCES chapters(id))''')
-
+                  created_at TEXT)''')
     conn.commit()
     conn.close()
 
-
 # ---------- کاربران ----------
-def get_user(chat_id):
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute("SELECT * FROM users WHERE chat_id=?", (chat_id,))
-    row = c.fetchone()
-    conn.close()
-    return row
-
-
 def save_user(chat_id, first_name, username):
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
@@ -82,6 +64,13 @@ def save_user(chat_id, first_name, username):
     conn.commit()
     conn.close()
 
+def get_user(chat_id):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT * FROM users WHERE chat_id=?", (chat_id,))
+    row = c.fetchone()
+    conn.close()
+    return row
 
 def block_user(chat_id):
     conn = sqlite3.connect(DB_NAME)
@@ -89,7 +78,6 @@ def block_user(chat_id):
     c.execute("UPDATE users SET is_blocked=1 WHERE chat_id=?", (chat_id,))
     conn.commit()
     conn.close()
-
 
 def get_all_users():
     conn = sqlite3.connect(DB_NAME)
@@ -101,7 +89,6 @@ def get_all_users():
     rows = c.fetchall()
     conn.close()
     return rows
-
 
 # ---------- اشتراک ----------
 def check_subscription(chat_id):
@@ -115,7 +102,6 @@ def check_subscription(chat_id):
             return True
     return False
 
-
 def activate_subscription(chat_id, plan, days=30):
     expires_at = (datetime.now() + timedelta(days=days)).isoformat()
     conn = sqlite3.connect(DB_NAME)
@@ -128,8 +114,7 @@ def activate_subscription(chat_id, plan, days=30):
     conn.commit()
     conn.close()
 
-
-# ---------- سهمیه روزانه ----------
+# ---------- سهمیه ----------
 def get_remaining_quota(chat_id, limit):
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
@@ -145,7 +130,6 @@ def get_remaining_quota(chat_id, limit):
         return limit
     conn.close()
     return max(0, limit - count)
-
 
 def consume_quota(chat_id):
     conn = sqlite3.connect(DB_NAME)
@@ -167,102 +151,109 @@ def consume_quota(chat_id):
     conn.commit()
     conn.close()
 
-
-# ---------- درس‌ها ----------
-def add_subject(name):
-    """درس جدید اضافه می‌کند. اگر وجود داشته باشد None برمی‌گرداند."""
+# ---------- state ----------
+def set_state(chat_id, action, payload=None):
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
-    try:
-        c.execute("INSERT INTO subjects (name, created_at) VALUES (?, ?)",
-                  (name.strip(), datetime.now().isoformat()))
-        conn.commit()
-        sid = c.lastrowid
-        conn.close()
-        return sid
-    except sqlite3.IntegrityError:
-        conn.close()
-        return None
+    c.execute('''INSERT INTO user_state (chat_id, action, payload, updated_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(chat_id) DO UPDATE SET
+                 action=excluded.action,
+                 payload=excluded.payload,
+                 updated_at=excluded.updated_at''',
+              (chat_id, action, json.dumps(payload or []), datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
 
-
-def get_subject_by_name(name):
+def get_state(chat_id):
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
-    c.execute("SELECT id, name FROM subjects WHERE name=?", (name.strip(),))
+    c.execute("SELECT action, payload FROM user_state WHERE chat_id=?", (chat_id,))
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        return None, None
+    return row[0], json.loads(row[1])
+
+def clear_state(chat_id):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("DELETE FROM user_state WHERE chat_id=?", (chat_id,))
+    conn.commit()
+    conn.close()
+
+# ---------- دسته‌بندی ----------
+def add_category(name):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("INSERT OR IGNORE INTO categories (name, parent_id, created_at) VALUES (?, NULL, ?)",
+              (name, datetime.now().isoformat()))
+    conn.commit()
+    c.execute("SELECT id FROM categories WHERE name=?", (name,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+def get_categories():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT id, name FROM categories ORDER BY name")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+def delete_category(cat_id):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("DELETE FROM notes WHERE category_id=?", (cat_id,))
+    c.execute("DELETE FROM categories WHERE id=?", (cat_id,))
+    conn.commit()
+    conn.close()
+
+def rename_category(cat_id, new_name):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("UPDATE categories SET name=? WHERE id=?", (new_name, cat_id))
+    conn.commit()
+    conn.close()
+
+# ---------- جزوه‌ها ----------
+def add_note(title, category_id, file_id, file_type, uploaded_by):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute('''INSERT INTO notes (title, category_id, file_id, file_type, uploaded_by, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)''',
+              (title, category_id, file_id, file_type, uploaded_by, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+
+def get_notes_by_category(cat_id):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT id, title, file_id, file_type FROM notes WHERE category_id=? ORDER BY id DESC",
+              (cat_id,))
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+def get_note(note_id):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT id, title, category_id, file_id, file_type FROM notes WHERE id=?", (note_id,))
     row = c.fetchone()
     conn.close()
     return row
 
-
-def get_all_subjects():
+def delete_note(note_id):
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
-    c.execute("SELECT id, name FROM subjects ORDER BY name")
-    rows = c.fetchall()
-    conn.close()
-    return rows
-
-
-# ---------- فصل‌ها ----------
-def add_chapter(subject_id, name):
-    """فصل جدید برای یک درس. اگر تکراری باشد None برمی‌گرداند."""
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    try:
-        c.execute("INSERT INTO chapters (subject_id, name, created_at) VALUES (?, ?, ?)",
-                  (subject_id, name.strip(), datetime.now().isoformat()))
-        conn.commit()
-        cid = c.lastrowid
-        conn.close()
-        return cid
-    except sqlite3.IntegrityError:
-        conn.close()
-        return None
-
-
-def get_chapters_by_subject(subject_id):
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute("SELECT id, name FROM chapters WHERE subject_id=? ORDER BY id",
-              (subject_id,))
-    rows = c.fetchall()
-    conn.close()
-    return rows
-
-
-# ---------- منابع (جزوه / نمونه سوال / کتاب) ----------
-def add_material(chapter_id, kind, title, file_id, file_name, uploaded_by):
-    if kind not in ("jozve", "sample", "book"):
-        raise ValueError("نوع فایل نامعتبر است.")
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute('''INSERT INTO materials
-                 (chapter_id, kind, title, file_id, file_name, uploaded_by, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)''',
-              (chapter_id, kind, title, file_id, file_name, uploaded_by,
-               datetime.now().isoformat()))
+    c.execute("DELETE FROM notes WHERE id=?", (note_id,))
     conn.commit()
-    mid = c.lastrowid
     conn.close()
-    return mid
 
-
-def get_materials(chapter_id, kind):
+def rename_note(note_id, new_title):
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
-    c.execute('''SELECT id, title, file_id, file_name
-                 FROM materials
-                 WHERE chapter_id=? AND kind=?
-                 ORDER BY id DESC''',
-              (chapter_id, kind))
-    rows = c.fetchall()
-    conn.close()
-    return rows
-
-
-def delete_material(material_id):
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute("DELETE FROM materials WHERE id=?", (material_id,))
+    c.execute("UPDATE notes SET title=? WHERE id=?", (new_title, note_id))
     conn.commit()
     conn.close()
