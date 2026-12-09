@@ -256,4 +256,4 @@ def rename_note(note_id, new_title):
     c = conn.cursor()
     c.execute("UPDATE notes SET title=? WHERE id=?", (new_title, note_id))
     conn.commit()
-    conn.close()
+    conn.close() 
